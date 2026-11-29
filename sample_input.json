@@ -1,0 +1,5 @@
+{
+  "state_vector": [0.70710678, 0.0, 0.0, 0.70710678],
+  "target_hardware": "quantinuum_h1",
+  "epsilon": 0.01
+}
