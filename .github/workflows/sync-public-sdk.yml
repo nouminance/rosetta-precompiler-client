@@ -1,0 +1,90 @@
+name: Sync Public Client SDK
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "public/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-public-sdk
+  cancel-in-progress: false
+
+env:
+  # Replace with your actual GitHub org/username and public companion repo name
+  PUBLIC_REPO: "<YOUR_ORG>/rosetta-precompiler-client"
+  PUBLIC_BRANCH: "main"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private repo (shallow)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Guard against accidental proprietary file leaks
+        run: |
+          set -euo pipefail
+          if [ ! -d "public" ]; then
+            echo "ERROR: public/ directory not found."
+            exit 1
+          fi
+
+          # Block proprietary compiler, calibration, and server files from ever syncing
+          FORBIDDEN=$(find public \
+            -iname "compiler_*.py" -o \
+            -iname "compiler_*.so" -o \
+            -iname "sagemaker_server.py" -o \
+            -iname "default_calibration.json" -o \
+            -iname "Dockerfile*" -o \
+            -iname "*.env*")
+
+          if [ -n "$FORBIDDEN" ]; then
+            echo "ERROR: Forbidden proprietary files detected in public/:"
+            echo "$FORBIDDEN"
+            exit 1
+          fi
+
+          # Confirm core public client SDK file exists
+          if [ ! -f "public/rsp_client.py" ] || [ ! -f "public/pyproject.toml" ]; then
+            echo "ERROR: Expected public/rsp_client.py and public/pyproject.toml."
+            exit 1
+          fi
+
+      - name: Clone public companion repository
+        env:
+          GH_TOKEN: ${{ secrets.PUBLIC_SDK_PUSH_TOKEN }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$PUBLIC_BRANCH" \
+            "https://x-access-token:${GH_TOKEN}@github.com/${PUBLIC_REPO}.git" \
+            /tmp/public-sdk
+
+      - name: Mirror public/ directory and push sanitized commit
+        run: |
+          set -euo pipefail
+          rsync -av --delete \
+            --exclude=".git" \
+            --exclude=".github" \
+            public/ /tmp/public-sdk/
+
+          cd /tmp/public-sdk
+          git config user.name "RSP Quantum Release Bot"
+          git config user.email "actions@github.com"
+
+          git add --all
+          if git diff --cached --quiet; then
+            echo "No changes detected in public/. Skipping push."
+            exit 0
+          fi
+
+          SHORT_SHA="${GITHUB_SHA::7}"
+          git commit -m "Sync Rosetta Precompiler client SDK (${SHORT_SHA})"
+          git push origin "$PUBLIC_BRANCH"
