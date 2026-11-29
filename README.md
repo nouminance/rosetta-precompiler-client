@@ -1,4 +1,4 @@
-# Rosetta Precompiler
+# osetta Precompiler
 
 **By RSP Quantum**
 
