@@ -1,83 +1,30 @@
-name: Sync Public Client SDK
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
 
-on:
-  push:
-    branches:
-      - main
-    paths:
-      - "public/**"
-  workflow_dispatch:
+[project]
+name = "rsp-rosetta-client"
+version = "0.1.0"
+description = "Amazon SageMaker AI client SDK, deployment verifier, and benchmark suite for RSP Quantum's Rosetta Precompiler."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "boto3>=1.34.0",
+    "numpy>=1.24.0",
+    "qiskit>=1.0.0",
+]
 
-permissions:
-  contents: read
+[project.optional-dependencies]
+benchmarks = [
+    "networkx>=3.0",
+    "tabulate>=0.9.0",
+    "pytket>=1.25.0",
+    "pytket-qiskit>=0.50.0",
+]
 
-concurrency:
-  group: sync-public-sdk
-  cancel-in-progress: false
+[project.scripts]
+rosetta-verify = "rosetta_verify:main"
+rosetta-benchmark = "rosetta_benchmark:main"
 
-env:
-  PUBLIC_REPO: "<YOUR_ORG>/rosetta-precompiler-client"
-  PUBLIC_BRANCH: "main"
-
-jobs:
-  sync:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout private repo (shallow)
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Guard against accidental proprietary file leaks
-        run: |
-          set -euo pipefail
-          if [ ! -d "public" ]; then
-            echo "ERROR: public/ directory not found."
-            exit 1
-          fi
-
-          FORBIDDEN=$(find public \
-            -iname "compiler_*.py" -o \
-            -iname "compiler_*.so" -o \
-            -iname "sagemaker_server.py" -o \
-            -iname "default_calibration.json" -o \
-            -iname "Dockerfile*" -o \
-            -iname "*.env*")
-          if [ -n "$FORBIDDEN" ]; then
-            echo "ERROR: Forbidden proprietary files detected in public/:"
-            echo "$FORBIDDEN"
-            exit 1
-          fi
-
-          if [ ! -f "public/rsp_client.py" ] || [ ! -f "public/pyproject.toml" ]; then
-            echo "ERROR: Expected public/rsp_client.py and public/pyproject.toml."
-            exit 1
-          fi
-
-      - name: Clone public companion repository
-        env:
-          GH_TOKEN: ${{ secrets.PUBLIC_SDK_PUSH_TOKEN }}
-        run: |
-          set -euo pipefail
-          git clone --depth 1 --branch "$PUBLIC_BRANCH" \
-            "https://x-access-token:${GH_TOKEN}@github.com/${PUBLIC_REPO}.git" \
-            /tmp/public-sdk
-
-      - name: Mirror public/ directory and push sanitized commit
-        run: |
-          set -euo pipefail
-          rsync -av --delete \
-            --exclude=".git" \
-            --exclude=".github" \
-            public/ /tmp/public-sdk/
-          cd /tmp/public-sdk
-          git config user.name "RSP Quantum Release Bot"
-          git config user.email "actions@github.com"
-          git add --all
-          if git diff --cached --quiet; then
-            echo "No changes detected in public/. Skipping push."
-            exit 0
-          fi
-          SHORT_SHA="${GITHUB_SHA::7}"
-          git commit -m "Sync Rosetta Precompiler client SDK (${SHORT_SHA})"
-          git push origin "$PUBLIC_BRANCH"
+[tool.setuptools]
+py-modules = ["rsp_client", "rosetta_verify", "rosetta_benchmark"]
