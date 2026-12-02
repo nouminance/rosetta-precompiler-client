@@ -17,8 +17,9 @@ Supports:
   operator-norm error budgeting (max_operator_error), Spacetime QEC (L3),
   Configurable-Gamma Clifford Doping (L2) with compact delta-patch hydration, and
   Unified Clifford Doping Spacetime (L4).
-- Direct client-side submission to Quantinuum, IBM Quantum, or Amazon Braket
-  hardware using the buyer's own credentials.
+- Direct client-side submission to Quantinuum, IBM Quantum, Amazon Braket, or
+  Q-CTRL Fire Opal (both IBM Quantum Functions `q-ctrl/performance-management`
+  and standalone `fireopal` SDK) using the buyer's own credentials.
 """
 import base64
 import gzip
@@ -710,6 +711,299 @@ class RSPClient:
         )
 
     @staticmethod
+    def _compact_to_active_qubits(
+        circuit: QuantumCircuit,
+        final_layout: Optional[Dict[Any, Any]] = None,
+    ) -> QuantumCircuit:
+        """
+        Strips unused idle physical qubits from a device-width compiled circuit
+        (e.g., 120Q/520Q Nighthawk) so third-party error-suppression tools like
+        Q-CTRL Fire Opal receive a compact, logical-width QuantumCircuit.
+        """
+        active_phys = set()
+        if final_layout:
+            for v in final_layout.values():
+                if int(v) < circuit.num_qubits:
+                    active_phys.add(int(v))
+        for inst in circuit.data:
+            if inst.operation.name not in ("barrier", "delay", "id"):
+                for q in inst.qubits:
+                    active_phys.add(circuit.find_bit(q).index)
+
+        if not active_phys or len(active_phys) == circuit.num_qubits:
+            return circuit.copy()
+
+        sorted_phys = sorted(active_phys)
+        phys_to_new = {p: i for i, p in enumerate(sorted_phys)}
+        compact = QuantumCircuit(len(sorted_phys), circuit.num_clbits)
+        compact.name = circuit.name
+        for inst in circuit.data:
+            if inst.operation.name in ("barrier", "delay"):
+                continue
+            q_idxs = [circuit.find_bit(q).index for q in inst.qubits]
+            if not all(q in phys_to_new for q in q_idxs):
+                continue
+            mq = [compact.qubits[phys_to_new[q]] for q in q_idxs]
+            mc = [compact.clbits[circuit.find_bit(c).index] for c in inst.clbits]
+            compact.append(inst.operation, mq, mc)
+        return compact
+
+    @classmethod
+    def to_qasm2(
+        cls,
+        compile_result: Dict[str, Any],
+        compact_active_qubits: bool = True,
+        append_measurements: bool = True,
+        hydrate_ensemble: bool = True,
+    ) -> Union[str, List[str]]:
+        """
+        Exports a compile() / compile_batch() result to OpenQASM 2.0 string(s)
+        compatible with Q-CTRL Fire Opal (`fireopal.execute` / `fireopal.validate`)
+        and other OpenQASM-native execution engines.
+        """
+        from qiskit import qasm2
+
+        compiled_obj = cls.deserialize_result(
+            compile_result, hydrate_ensemble=hydrate_ensemble
+        )
+        diagnostics = compile_result.get("diagnostics") or {}
+        final_layout = diagnostics.get("final_layout")
+
+        if isinstance(compiled_obj, Circuit):
+            tk_copy = compiled_obj.copy()
+            tk_copy.replace_implicit_wire_swaps()
+            circuits = [tk_to_qiskit(tk_copy)]
+            was_list = False
+        elif isinstance(compiled_obj, list):
+            circuits = list(compiled_obj)
+            was_list = True
+        else:
+            circuits = [compiled_obj]
+            was_list = False
+
+        qasm_strings: List[str] = []
+        for circ in circuits:
+            qc = (
+                cls._compact_to_active_qubits(circ, final_layout=final_layout)
+                if compact_active_qubits
+                else circ.copy()
+            )
+            if append_measurements and not any(
+                inst.operation.name == "measure" for inst in qc.data
+            ):
+                qc.measure_all()
+            qasm_strings.append(qasm2.dumps(qc))
+
+        return qasm_strings if was_list else qasm_strings[0]
+
+    @classmethod
+    def estimate_fire_opal_function_size(
+        cls,
+        circuits: List[QuantumCircuit],
+    ) -> str:
+        """
+        Computes the required Q-CTRL Performance Management `function_size`
+        ("S", "M", or "L") from active qubit count and 2Q gate depth:
+          - "S": <= 40 active qubits and <= 40 two-qubit depth
+          - "M": <= 100 active qubits and <= 100 two-qubit depth
+          - "L": > 100 active qubits or > 100 two-qubit depth
+        """
+        max_active = 0
+        max_d2q = 0
+        for qc in circuits:
+            active_qs = {
+                qc.find_bit(q).index
+                for inst in qc.data
+                if inst.operation.name not in ("barrier", "delay", "id")
+                for q in inst.qubits
+            }
+            max_active = max(max_active, len(active_qs) or qc.num_qubits)
+            max_d2q = max(max_d2q, cls._two_qubit_depth(qc))
+
+        if max_active > 100 or max_d2q > 100:
+            return "L"
+        if max_active > 40 or max_d2q > 40:
+            return "M"
+        return "S"
+
+    def submit_to_fire_opal(
+        self,
+        compile_result: Dict[str, Any],
+        mode: str = "qiskit_function",
+        backend_name: Optional[str] = None,
+        shots: int = 2048,
+        # --- IBM Quantum Functions (`q-ctrl/performance-management`) options ---
+        primitive: str = "sampler",
+        observables: Optional[Any] = None,
+        instance: Optional[str] = None,
+        function_size: Optional[str] = None,
+        options: Optional[Dict[str, Any]] = None,
+        perf_mgmt_function: Optional[Any] = None,
+        # --- Standalone `fire-opal` SDK options ---
+        credentials: Optional[Any] = None,
+        validate_circuits: bool = True,
+        # --- Shared preprocessing options ---
+        compact_active_qubits: bool = True,
+        append_measurements: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Submits Rosetta-precompiled circuit(s) to Q-CTRL Fire Opal for automated
+        runtime error suppression (dynamical decoupling, readout mitigation, and
+        layout/pulse optimization).
+
+        Modes:
+          1. `mode="qiskit_function"` (Recommended for IBM Quantum / Nighthawk):
+             Submits via Q-CTRL's `q-ctrl/performance-management` Qiskit Function
+             using `qiskit-ibm-catalog` (supports `primitive="sampler"` and
+             `primitive="estimator"`).
+          2. `mode="fireopal_sdk"`:
+             Exports OpenQASM 2.0 and submits via the standalone `fire-opal`
+             Python package (`fireopal.validate` + `fireopal.execute`).
+        """
+        compiled_obj = self.deserialize_result(compile_result, hydrate_ensemble=True)
+        diagnostics = compile_result.get("diagnostics") or {}
+        metadata = compile_result.get("metadata") or {}
+        final_layout = diagnostics.get("final_layout")
+
+        if isinstance(compiled_obj, Circuit):
+            tk_copy = compiled_obj.copy()
+            tk_copy.replace_implicit_wire_swaps()
+            raw_circuits = [tk_to_qiskit(tk_copy)]
+        elif isinstance(compiled_obj, list):
+            raw_circuits = list(compiled_obj)
+        else:
+            raw_circuits = [compiled_obj]
+
+        prepared_circuits: List[QuantumCircuit] = []
+        for circ in raw_circuits:
+            qc = (
+                self._compact_to_active_qubits(circ, final_layout=final_layout)
+                if compact_active_qubits
+                else circ.copy()
+            )
+            if (
+                primitive.lower() == "sampler"
+                and append_measurements
+                and not any(inst.operation.name == "measure" for inst in qc.data)
+            ):
+                qc.measure_all()
+            prepared_circuits.append(qc)
+
+        # --- Mode 1: IBM Quantum Functions (`q-ctrl/performance-management`) ---
+        if mode == "qiskit_function":
+            if backend_name is None:
+                raise ValueError(
+                    "backend_name (e.g., 'ibm_phoenix', 'ibm_miami', 'ibm_fez') "
+                    "is required for Q-CTRL Performance Management."
+                )
+
+            perf_mgmt = perf_mgmt_function
+            if perf_mgmt is None:
+                try:
+                    from qiskit_ibm_catalog import QiskitFunctionsCatalog
+                except ImportError as exc:
+                    raise ImportError(
+                        "Install qiskit-ibm-catalog to use Q-CTRL Performance Management: "
+                        "pip install qiskit-ibm-catalog"
+                    ) from exc
+                catalog = QiskitFunctionsCatalog()
+                perf_mgmt = catalog.load("q-ctrl/performance-management")
+
+            prim = primitive.lower().strip()
+            if prim == "estimator":
+                if observables is None:
+                    raise ValueError(
+                        "observables must be provided when primitive='estimator'."
+                    )
+                if isinstance(observables, list) and len(observables) == len(prepared_circuits):
+                    pubs = [(qc, obs) for qc, obs in zip(prepared_circuits, observables)]
+                else:
+                    pubs = [(qc, observables) for qc in prepared_circuits]
+            elif prim == "sampler":
+                pubs = [(qc,) for qc in prepared_circuits]
+            else:
+                raise ValueError("primitive must be 'sampler' or 'estimator'.")
+
+            resolved_size = function_size or self.estimate_fire_opal_function_size(
+                prepared_circuits
+            )
+            run_options = dict(options or {})
+            if prim == "sampler" and "default_shots" not in run_options:
+                run_options["default_shots"] = int(shots)
+
+            run_kwargs: Dict[str, Any] = {
+                "primitive": prim,
+                "pubs": pubs,
+                "backend_name": backend_name,
+                "function_size": resolved_size,
+                "options": run_options,
+            }
+            if instance is not None:
+                run_kwargs["instance"] = instance
+
+            job = perf_mgmt.run(**run_kwargs)
+            return {
+                "provider": "qctrl_fire_opal_qiskit_function",
+                "primitive": prim,
+                "backend_name": backend_name,
+                "function_size": resolved_size,
+                "job": job,
+                "circuits": prepared_circuits,
+                "circuit_signs": metadata.get("circuit_signs", [1]),
+                "gamma": metadata.get("gamma", 1.0),
+            }
+
+        # --- Mode 2: Standalone `fire-opal` Python SDK ---
+        if mode == "fireopal_sdk":
+            if credentials is None or backend_name is None:
+                raise ValueError(
+                    "Both credentials (from fireopal.credentials.make_credentials_for_*) "
+                    "and backend_name are required for mode='fireopal_sdk'."
+                )
+            try:
+                import fireopal as fo
+            except ImportError as exc:
+                raise ImportError(
+                    "Install fire-opal to use standalone Fire Opal submission: "
+                    "pip install fire-opal"
+                ) from exc
+
+            from qiskit import qasm2
+
+            qasm_list = [qasm2.dumps(qc) for qc in prepared_circuits]
+            validation_result = None
+            if validate_circuits:
+                validation_result = fo.validate(
+                    circuits=qasm_list,
+                    credentials=credentials,
+                    backend_name=backend_name,
+                )
+                if validation_result.get("results"):
+                    raise ValueError(
+                        f"Fire Opal circuit validation reported issues: {validation_result}"
+                    )
+
+            job = fo.execute(
+                circuits=qasm_list,
+                shot_count=int(shots),
+                credentials=credentials,
+                backend_name=backend_name,
+            )
+            return {
+                "provider": "qctrl_fire_opal_sdk",
+                "backend_name": backend_name,
+                "job": job,
+                "validation": validation_result,
+                "qasm_circuits": qasm_list,
+                "circuit_signs": metadata.get("circuit_signs", [1]),
+                "gamma": metadata.get("gamma", 1.0),
+            }
+
+        raise ValueError(
+            f"Unsupported Fire Opal mode '{mode}'. Use 'qiskit_function' or 'fireopal_sdk'."
+        )
+
+    @staticmethod
     def recombine_qpd_expectation(
         kernel_expvals: List[float], compile_result: Dict[str, Any]
     ) -> float:
@@ -1215,12 +1509,30 @@ class RSPClient:
         braket_s3_folder: Optional[Tuple[str, str]] = None,
         sampler: Optional[Any] = None,
         append_measurements: bool = True,
+        fire_opal_mode: Optional[str] = None,
+        fire_opal_kwargs: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Submits the precompiled circuit(s) directly from the buyer's environment
         to quantum hardware using the buyer's own credentials.
         Automatically hydrates compact L2/L4 QPD ensembles before submission.
+        Set `fire_opal_mode="qiskit_function"` or `"fireopal_sdk"` to route
+        submission through Q-CTRL Fire Opal error suppression.
         """
+        # --- Path 0: Q-CTRL Fire Opal (IBM Quantum Functions or Fire Opal SDK) ---
+        if fire_opal_mode is not None:
+            fo_kwargs = dict(fire_opal_kwargs or {})
+            fo_kwargs.setdefault("shots", shots)
+            fo_kwargs.setdefault("append_measurements", append_measurements)
+            if "backend_name" not in fo_kwargs and backend is not None:
+                b_name = getattr(backend, "name", None)
+                fo_kwargs["backend_name"] = b_name() if callable(b_name) else b_name
+            return self.submit_to_fire_opal(
+                compile_result=compile_result,
+                mode=fire_opal_mode,
+                **fo_kwargs,
+            )
+
         compiled_obj = self.deserialize_result(compile_result, hydrate_ensemble=True)
         diagnostics = compile_result.get("diagnostics") or {}
         metadata = compile_result.get("metadata") or {}
@@ -1273,7 +1585,8 @@ class RSPClient:
 
         if backend is None and sampler is None:
             raise ValueError(
-                "Provide a Quantinuum/IBM `backend`, a Qiskit `sampler`, or `braket_device_arn`."
+                "Provide a Quantinuum/IBM `backend`, a Qiskit `sampler`, "
+                "`braket_device_arn`, or `fire_opal_mode`."
             )
 
         # --- Path 2: Quantinuum Native PyTKET Backend (H1 / H2 / Helios via QNexus) ---
@@ -1341,14 +1654,16 @@ class RSPClient:
         braket_s3_folder: Optional[Tuple[str, str]] = None,
         sampler: Optional[Any] = None,
         calibration: Optional[Dict[str, Any]] = None,
+        fire_opal_mode: Optional[str] = None,
+        fire_opal_kwargs: Optional[Dict[str, Any]] = None,
         **compile_kwargs: Any,
     ) -> Dict[str, Any]:
         """
         One-call enterprise workflow:
         1. Fetches/caches daily calibration data client-side (from backend or URL).
         2. Compiles inside the buyer's locked SageMaker AI endpoint.
-        3. Submits the optimized circuit directly to quantum hardware using the
-           buyer's local credentials.
+        3. Submits the optimized circuit directly to quantum hardware (or Q-CTRL
+           Fire Opal) using the buyer's local credentials.
         """
         compile_result = self.compile(
             target=target,
@@ -1364,6 +1679,8 @@ class RSPClient:
             braket_device_arn=braket_device_arn,
             braket_s3_folder=braket_s3_folder,
             sampler=sampler,
+            fire_opal_mode=fire_opal_mode,
+            fire_opal_kwargs=fire_opal_kwargs,
         )
         return {
             "compile_result": compile_result,
