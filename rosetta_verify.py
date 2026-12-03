@@ -2,19 +2,19 @@
 rosetta_verify.py
 -----------------
 End-to-end deployment verification for RSP Quantum's Rosetta Precompiler
-on Amazon SageMaker AI (Real-Time endpoints and Batch Transform).
+on Amazon SageMaker AI (Real-Time endpoints and Enterprise Batch Transform).
 
 Usage:
   # 1. Fast 6-target smoke test + calibration, Helios floor & L2 QPD checks
   rosetta-verify --endpoint rosetta-precompiler-endpoint --region us-west-1
 
-  # 2. Utility-scale speed & memory check (1,000Q GHZ + 520Q Nighthawk r3 + 100Q QFT)
+  # 2. Utility-scale speed & memory check (uses Real-Time streaming up to 8 min)
   rosetta-verify --endpoint rosetta-precompiler-endpoint --region us-west-1 --mode utility
 
   # 3. Full suite (smoke + utility)
   rosetta-verify --endpoint rosetta-precompiler-endpoint --region us-west-1 --mode all
 
-  # 4. SageMaker Batch Transform check (>25 MB / >60 s path, no running endpoint needed)
+  # 4. Annual / Enterprise License only: SageMaker Batch Transform check (>25 MB / >8 min)
   rosetta-verify --mode batch --model-name rosetta-precompiler-v1 \
     --s3-input s3://my-bucket/in/ --s3-output s3://my-bucket/out/
 """
@@ -189,6 +189,7 @@ def run_smoke_suite(client: RSPClient) -> None:
         )
 
     # Verify L2 Compact Clifford Doping + Client-Side Delta-Patch Hydration
+    # + Nighthawk rx-free basis guardrail
     t0 = time.perf_counter()
     res_l2 = client.compile(
         target=qc_nc,
@@ -206,6 +207,9 @@ def run_smoke_suite(client: RSPClient) -> None:
     hydrated = client.deserialize_result(res_l2, hydrate_ensemble=True)
     assert isinstance(hydrated, list) and len(hydrated) == 16, (
         f"Expected 16 hydrated QPD kernels, got {type(hydrated).__name__}"
+    )
+    assert "rx" not in hydrated[0].count_ops(), (
+        "Nighthawk L2 Clifford doping should exclude continuous 'rx' from basis."
     )
 
     metrics_l2 = client.get_metrics(res_l2)
@@ -250,12 +254,22 @@ def run_utility_suite(client: RSPClient) -> None:
             ),
         ),
         (
+            "56Q QFT (Quantinuum H2)",
+            build_qft(56),
+            dict(
+                target_hardware="quantinuum_h2",
+                epsilon=0.01,
+                max_operator_error=0.01,
+            ),
+        ),
+        (
             "100Q QFT (IBM Nighthawk r2)",
             build_qft(100),
             dict(
                 target_hardware="ibm_nighthawk_r2",
                 routing_pass="single",
                 epsilon=0.01,
+                max_operator_error=0.01,
                 enable_noise_mitigation=False,
             ),
         ),
@@ -272,7 +286,7 @@ def run_utility_suite(client: RSPClient) -> None:
 
     for name, qc, kwargs in workloads:
         t0 = time.perf_counter()
-        res = client.compile(target=qc, verify_digest=True, **kwargs)
+        res = client.compile(target=qc, verify_digest=True, stream=True, **kwargs)
         e2e = time.perf_counter() - t0
         assert res.get("status") == "SUCCESS", f"{name} failed: {res}"
 
@@ -281,13 +295,16 @@ def run_utility_suite(client: RSPClient) -> None:
         if metrics["compressed_2q_gates"] > 0:
             extra = (
                 f"Compressed={metrics['compressed_2q_gates']} "
-                f"dOp<={metrics['operator_error_bound']:.3f}"
+                f"dOp<={metrics['operator_error_bound']:.4f}"
             )
         _print_row(name, res, metrics, e2e, extra=extra)
 
 
 def run_batch_check(args: argparse.Namespace) -> None:
-    print("\n=== Rosetta Precompiler: SageMaker Batch Transform Verification ===")
+    print(
+        "\n=== Rosetta Precompiler: SageMaker Batch Transform Verification "
+        "(Annual / Enterprise License) ==="
+    )
     client = RSPClient(region_name=args.region, aws_profile=args.profile)
     qc = build_ghz(520)
     t0 = time.perf_counter()
@@ -333,7 +350,7 @@ def main() -> None:
         "--mode",
         choices=["smoke", "utility", "all", "batch"],
         default="smoke",
-        help="Verification depth (default: smoke).",
+        help="Verification depth (default: smoke; 'batch' requires an Annual / Enterprise license).",
     )
     parser.add_argument(
         "--model-name",
