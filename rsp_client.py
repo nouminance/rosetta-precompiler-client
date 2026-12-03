@@ -4,11 +4,13 @@ rsp_client.py
 RSP Quantum — Rosetta Precompiler Python Client SDK (Amazon SageMaker AI Edition).
 
 Supports:
-- Direct private invocation of an AWS Marketplace Amazon SageMaker AI Real-Time
-  endpoint (standard <= 60 s or streaming up to 8 min via `stream=True`, up to
-  25 MB with automatic gzip compression) and optional Enterprise SageMaker Batch
+- Pay-As-You-Go & Annual/Enterprise Real-Time Endpoints: Direct private invocation
+  of an AWS Marketplace Amazon SageMaker AI Real-Time endpoint (standard <= 60 s,
+  or streaming up to 8 min via `stream=True`, up to 25 MB with automatic gzip
+  compression), plus optional legacy HTTP mode.
+- Annual / Enterprise License Batch Transform: High-volume offline SageMaker Batch
   Transform via `compile_batch()` (up to 100 MB / 60 min inside the buyer's AWS
-  account), plus optional legacy HTTP mode.
+  account; requires an Annual / Enterprise AWS Marketplace license).
 - Automatic 24-hour (or configurable TTL / on-demand) local caching of daily
   hardware calibration snapshots (coupling_map, t1, t2, basis_gates, edge_errors,
   and Quantinuum 2Q fidelity), isolated per (target_hardware, backend).
@@ -44,7 +46,6 @@ from qiskit.circuit.library import IGate, RZGate, SGate, SdgGate, ZGate
 from qiskit.quantum_info import (
     DensityMatrix,
     Statevector,
-    hellinger_fidelity,
     partial_trace,
     state_fidelity,
 )
@@ -568,18 +569,18 @@ class RSPClient:
     """
     Client SDK for RSP Quantum — Rosetta Precompiler.
 
-    Primary mode (AWS Marketplace / Amazon SageMaker AI):
+    Pay-As-You-Go & Annual/Enterprise Real-Time Mode (Amazon SageMaker AI):
         client = RSPClient(endpoint_name="my-rsp-precompiler-endpoint", region_name="us-west-1")
         # Standard compile (<= 60 s):
         res = client.compile(qc, target_hardware="ibm_nighthawk_r2")
-        # Long-running Real-Time compile (up to 8 min, no Batch Transform required):
+        # Long-running single-circuit compile (up to 8 min, <= 25 MB, no Batch Transform required):
         res = client.compile(qc, target_hardware="ibm_nighthawk_r3", stream=True)
 
-    Enterprise Batch-only mode (SageMaker Batch Transform without a persistent endpoint):
+    Annual / Enterprise Batch-only Mode (SageMaker Batch Transform, up to 100 MB / 60 min):
         client = RSPClient(region_name="us-west-1")
         result = client.compile_batch(circuit, model_name="my-rosetta-model", ...)
 
-    Legacy HTTP mode:
+    Legacy HTTP Mode:
         client = RSPClient(api_key="...", base_url="https://...")
     """
 
@@ -611,7 +612,7 @@ class RSPClient:
         elif self.base_url:
             self.transport = "http"
         else:
-            # Allow batch-only initialization (compile_batch creates its own AWS clients)
+            # Allow Annual/Enterprise batch-only initialization (compile_batch creates its own AWS clients)
             self.transport = "sagemaker_batch_only"
 
         self.calibration_cache = DailyCalibrationCache(
@@ -1277,8 +1278,8 @@ class RSPClient:
                 size_mb = round(len(body_bytes) / (1024 * 1024), 2)
                 raise ValueError(
                     f"Compressed payload ({size_mb} MB) exceeds Amazon SageMaker AI's "
-                    "25 MB Real-Time endpoint limit. Use Enterprise client.compile_batch() "
-                    "for payloads up to 100 MB."
+                    "25 MB Real-Time endpoint limit. Payloads up to 100 MB require an "
+                    "Annual / Enterprise AWS Marketplace license via client.compile_batch()."
                 )
 
             attrs: List[str] = []
@@ -1392,7 +1393,8 @@ class RSPClient:
 
         raise ValueError(
             "Client initialized without endpoint_name or base_url. "
-            "Use compile_batch() or provide endpoint_name for real-time compile()."
+            "Use compile_batch() (Annual / Enterprise license) or provide endpoint_name "
+            "for Real-Time compile()."
         )
 
     def compile(
@@ -1417,10 +1419,13 @@ class RSPClient:
         stream: bool = False,
     ) -> Dict[str, Any]:
         """
-        Compiles a circuit or state target via the configured SageMaker AI endpoint.
+        Compiles a single circuit or state target via the configured SageMaker AI
+        Real-Time endpoint (supported on both Pay-As-You-Go and Annual/Enterprise
+        licenses, up to 25 MB with automatic gzip compression).
+
         Set `stream=True` to use SageMaker Real-Time response streaming
-        (`invoke_endpoint_with_response_stream`) for compiles between 60 s and 8 min
-        without requiring Batch Transform.
+        (`invoke_endpoint_with_response_stream`) for long-running single compiles
+        between 60 s and 8 min without requiring Batch Transform.
         """
         if routing_pass == "double_statevector":
             if isinstance(target, QuantumCircuit):
@@ -1507,11 +1512,13 @@ class RSPClient:
         verify_digest: bool = False,
     ) -> Dict[str, Any]:
         """
-        Enterprise-tier workflow: Compiles very large circuits (>25 MB payload or
-        >8 min runtime) using Amazon SageMaker Batch Transform (up to 100 MB payload /
-        60 min runtime, strictly inside the buyer's AWS account with zero external
-        network access). For Pay-As-You-Go real-time endpoints up to 8 min, use
-        `compile(..., stream=True)` instead.
+        Annual / Enterprise License Workflow: Compiles high-volume offline jobs or
+        very large circuits (>25 MB payload or >8 min runtime) using Amazon SageMaker
+        Batch Transform (up to 100 MB payload / 60 min runtime, strictly inside the
+        buyer's AWS account with zero external network access).
+
+        Note: SageMaker Batch Transform is disabled on Pay-As-You-Go licenses. For
+        Pay-As-You-Go single-circuit compiles up to 8 min, use `compile(..., stream=True)`.
         """
         payload, virtual_mapping, processed_target = self._build_payload(
             target=target,
@@ -1966,4 +1973,4 @@ class RSPClient:
             "ensemble_size": ensemble_size,
             "gamma": metadata.get("gamma", 1.0),
             "syndrome_measurements": syndrome_ops,
-          }
+        }
