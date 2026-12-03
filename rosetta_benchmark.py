@@ -7,10 +7,10 @@ Optimization Level 3 (and optional PyTKET Standard) on identical hardware
 topologies and native gate sets.
 
 Usage:
-  # Fast standard suite (Heavy-Hex, Nighthawk r2, Quantinuum Helios)
+  # Fast standard suite (Heavy-Hex, Nighthawk r2, Quantinuum H2, Quantinuum Helios)
   rosetta-benchmark --endpoint rosetta-precompiler-endpoint --region us-west-1 --suite standard
 
-  # Utility-scale suite (100Q QFT, 120Q 2D Trotter, 520Q Nighthawk r3, 1,000Q GHZ)
+  # Utility-scale suite (56Q H2, 100Q QFT, 120Q 2D Trotter, 520Q Nighthawk r3, 1,000Q GHZ)
   rosetta-benchmark --endpoint rosetta-precompiler-endpoint --region us-west-1 --suite utility
 
   # Include PyTKET baseline and export JSON report
@@ -52,6 +52,8 @@ class WorkloadSpec:
     epsilon: float
     timeout_s: int
     enforce_hw_angle_floor: bool = False
+    max_operator_error: Optional[float] = None
+    stream: bool = False
 
 
 # ==========================================
@@ -348,18 +350,97 @@ def run_local_baseline(
 STANDARD_SUITE = [
     WorkloadSpec("16Q QFT", "qft", 16, "ibm_heavy_hex", "double", 0.0, 45),
     WorkloadSpec("16Q QFT", "qft", 16, "ibm_nighthawk_r2", "double", 0.0, 45),
+    WorkloadSpec("16Q QFT", "qft", 16, "quantinuum_h2", "double", 0.0, 45),
     WorkloadSpec("16Q QFT", "qft", 16, "quantinuum_helios", "double", 0.0, 45),
     WorkloadSpec("40Q TFIM", "tfim", 40, "ibm_nighthawk_r2", "double", 0.0, 45),
+    WorkloadSpec("40Q TFIM", "tfim", 40, "quantinuum_h2", "double", 0.0, 45),
     WorkloadSpec("40Q TFIM", "tfim", 40, "quantinuum_helios", "double", 0.0, 45),
 ]
 
 UTILITY_SUITE = [
-    WorkloadSpec("100Q QFT (eps=0.01)", "qft", 100, "ibm_nighthawk_r2", "single", 0.01, 60),
-    WorkloadSpec("98Q QFT (Helios Floor)", "qft", 98, "quantinuum_helios", "single", 0.01, 60, True),
-    WorkloadSpec("120Q 2D Trotter", "trotter2d", 120, "ibm_nighthawk_r2", "single", 0.0, 60),
-    WorkloadSpec("520Q GHZ", "ghz", 520, "ibm_nighthawk_r3", "single", 0.0, 45),
-    WorkloadSpec("1,000Q GHZ", "ghz", 1000, "ibm_heavy_hex", "single", 0.0, 45),
-    WorkloadSpec("1,000Q GHZ", "ghz", 1000, "quantinuum_helios", "single", 0.0, 45),
+    WorkloadSpec(
+        "56Q QFT (dOp<=0.01)",
+        "qft",
+        56,
+        "quantinuum_h2",
+        "single",
+        0.01,
+        60,
+        max_operator_error=0.01,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "56Q GHZ",
+        "ghz",
+        56,
+        "quantinuum_h2",
+        "single",
+        0.0,
+        45,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "100Q QFT (dOp<=0.01)",
+        "qft",
+        100,
+        "ibm_nighthawk_r2",
+        "single",
+        0.01,
+        60,
+        max_operator_error=0.01,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "98Q QFT (Helios Floor)",
+        "qft",
+        98,
+        "quantinuum_helios",
+        "single",
+        0.01,
+        60,
+        enforce_hw_angle_floor=True,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "120Q 2D Trotter",
+        "trotter2d",
+        120,
+        "ibm_nighthawk_r2",
+        "single",
+        0.0,
+        60,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "520Q GHZ",
+        "ghz",
+        520,
+        "ibm_nighthawk_r3",
+        "single",
+        0.0,
+        45,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "1,000Q GHZ",
+        "ghz",
+        1000,
+        "ibm_heavy_hex",
+        "single",
+        0.0,
+        45,
+        stream=True,
+    ),
+    WorkloadSpec(
+        "1,000Q GHZ",
+        "ghz",
+        1000,
+        "quantinuum_helios",
+        "single",
+        0.0,
+        45,
+        stream=True,
+    ),
 ]
 
 
@@ -471,9 +552,11 @@ def main() -> None:
             target_hardware=spec.target_hardware,
             routing_pass=spec.routing_pass,
             epsilon=spec.epsilon,
+            max_operator_error=spec.max_operator_error,
             enable_noise_mitigation=False,
             enforce_hw_angle_floor=spec.enforce_hw_angle_floor,
             verify_digest=True,
+            stream=spec.stream,
         )
         e2e_s = round(time.perf_counter() - t0, 3)
         metrics = client.get_metrics(res)
@@ -518,6 +601,8 @@ def main() -> None:
                 "target_hardware": spec.target_hardware,
                 "num_qubits": spec.num_qubits,
                 "epsilon": spec.epsilon,
+                "max_operator_error": spec.max_operator_error,
+                "stream": spec.stream,
                 "rosetta": {
                     "two_q": metrics["2_qubit_gates"],
                     "two_q_depth": metrics["2_qubit_depth"],
