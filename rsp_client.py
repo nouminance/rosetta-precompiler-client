@@ -5,9 +5,10 @@ RSP Quantum — Rosetta Precompiler Python Client SDK (Amazon SageMaker AI Editi
 
 Supports:
 - Direct private invocation of an AWS Marketplace Amazon SageMaker AI Real-Time
-  endpoint (up to 25 MB / 60 s, with automatic gzip compression) and SageMaker
-  Batch Transform via compile_batch() (up to 100 MB / 60 min inside the buyer's
-  AWS account), plus optional legacy HTTP mode.
+  endpoint (standard <= 60 s or streaming up to 8 min via `stream=True`, up to
+  25 MB with automatic gzip compression) and optional Enterprise SageMaker Batch
+  Transform via `compile_batch()` (up to 100 MB / 60 min inside the buyer's AWS
+  account), plus optional legacy HTTP mode.
 - Automatic 24-hour (or configurable TTL / on-demand) local caching of daily
   hardware calibration snapshots (coupling_map, t1, t2, basis_gates, edge_errors,
   and Quantinuum 2Q fidelity), isolated per (target_hardware, backend).
@@ -22,6 +23,7 @@ Supports:
   and standalone `fireopal` SDK) using the buyer's own credentials.
 """
 import base64
+import codecs
 import gzip
 import hashlib
 import io
@@ -51,6 +53,7 @@ from qiskit.transpiler.preset_passmanagers import generate_preset_pass_manager
 
 SAGEMAKER_REALTIME_SAFE_BYTES = 24 * 1024 * 1024  # Margin below AWS 25 MB hard cap
 SAGEMAKER_GZIP_THRESHOLD_BYTES = 64 * 1024        # Auto-gzip payloads > 64 KB
+SAGEMAKER_STREAM_READ_TIMEOUT_S = 500             # Covers AWS 8-min (480 s) stream window
 
 
 class ComplexEncoder(json.JSONEncoder):
@@ -377,6 +380,7 @@ class RSPDataEncoder:
         backend: Optional[Any] = None,
         force_refresh_calibration: bool = False,
         verify_digest: bool = False,
+        stream: bool = False,
     ) -> Dict[str, Any]:
         if isinstance(data, list):
             data = np.array(data)
@@ -408,6 +412,7 @@ class RSPDataEncoder:
                 backend=backend,
                 force_refresh_calibration=force_refresh_calibration,
                 verify_digest=verify_digest,
+                stream=stream,
             )
         elif isinstance(data, dict):
             norm = np.sqrt(sum(abs(v) ** 2 for v in data.values()))
@@ -436,6 +441,7 @@ class RSPDataEncoder:
                 backend=backend,
                 force_refresh_calibration=force_refresh_calibration,
                 verify_digest=verify_digest,
+                stream=stream,
             )
         raise ValueError("Unsupported data type.")
 
@@ -564,8 +570,12 @@ class RSPClient:
 
     Primary mode (AWS Marketplace / Amazon SageMaker AI):
         client = RSPClient(endpoint_name="my-rsp-precompiler-endpoint", region_name="us-west-1")
+        # Standard compile (<= 60 s):
+        res = client.compile(qc, target_hardware="ibm_nighthawk_r2")
+        # Long-running Real-Time compile (up to 8 min, no Batch Transform required):
+        res = client.compile(qc, target_hardware="ibm_nighthawk_r3", stream=True)
 
-    Batch-only mode (SageMaker Batch Transform without a persistent endpoint):
+    Enterprise Batch-only mode (SageMaker Batch Transform without a persistent endpoint):
         client = RSPClient(region_name="us-west-1")
         result = client.compile_batch(circuit, model_name="my-rosetta-model", ...)
 
@@ -638,15 +648,27 @@ class RSPClient:
     def _boto3_client(self, service_name: str) -> Any:
         try:
             import boto3
+            from botocore.config import Config
         except ImportError as exc:
             raise ImportError(
                 "boto3 is required for Amazon SageMaker AI endpoints and Batch Transform. "
                 "Install it with: pip install boto3"
             ) from exc
+
         session = boto3.Session(
             profile_name=self.aws_profile,
             region_name=self.region_name,
         )
+        if service_name == "sagemaker-runtime":
+            # 500 s read timeout supports SageMaker Real-Time streaming (up to 8 min)
+            # without botocore timing out locally at 60 s or duplicate-retrying long runs.
+            cfg = Config(
+                read_timeout=SAGEMAKER_STREAM_READ_TIMEOUT_S,
+                connect_timeout=15,
+                retries={"max_attempts": 1},
+            )
+            return session.client(service_name, config=cfg)
+
         return session.client(service_name)
 
     @staticmethod
@@ -1225,7 +1247,25 @@ class RSPClient:
 
         return payload, virtual_mapping, processed_target
 
-    def _invoke(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+    @staticmethod
+    def _consume_ndjson_line(line: str) -> Optional[Dict[str, Any]]:
+        cleaned = line.strip()
+        if not cleaned:
+            return None
+        msg = json.loads(cleaned)
+        event = msg.get("event")
+        if event == "result":
+            return msg.get("payload")
+        if event == "error":
+            raise RuntimeError(
+                f"SageMaker Streaming Compilation Error: {msg.get('payload')}"
+            )
+        # Ignore heartbeat keep-alive lines
+        return None
+
+    def _invoke(
+        self, payload: Dict[str, Any], stream: bool = False
+    ) -> Dict[str, Any]:
         serialized_body = json.dumps(payload, cls=ComplexEncoder)
 
         if self.transport == "sagemaker":
@@ -1237,18 +1277,68 @@ class RSPClient:
                 size_mb = round(len(body_bytes) / (1024 * 1024), 2)
                 raise ValueError(
                     f"Compressed payload ({size_mb} MB) exceeds Amazon SageMaker AI's "
-                    "25 MB Real-Time endpoint limit. Use client.compile_batch() to run "
-                    "up to 100 MB / 60-minute compilations via SageMaker Batch Transform."
+                    "25 MB Real-Time endpoint limit. Use Enterprise client.compile_batch() "
+                    "for payloads up to 100 MB."
                 )
+
+            attrs: List[str] = []
+            if use_gzip:
+                attrs.append("encoding=gzip")
+            if stream:
+                attrs.append("stream=true")
 
             invoke_kwargs: Dict[str, Any] = {
                 "EndpointName": self.endpoint_name,
                 "ContentType": "application/json",
-                "Accept": "application/json",
+                "Accept": "application/x-ndjson" if stream else "application/json",
                 "Body": body_bytes,
             }
-            if use_gzip:
-                invoke_kwargs["CustomAttributes"] = "encoding=gzip"
+            if attrs:
+                invoke_kwargs["CustomAttributes"] = ",".join(attrs)
+
+            if stream:
+                response = self._sm_runtime.invoke_endpoint_with_response_stream(
+                    **invoke_kwargs
+                )
+                decoder = codecs.getincrementaldecoder("utf-8")()
+                buf = ""
+                final_result: Optional[Dict[str, Any]] = None
+
+                for event in response["Body"]:
+                    if "PayloadPart" in event:
+                        buf += decoder.decode(event["PayloadPart"]["Bytes"])
+                        while "\n" in buf:
+                            line, buf = buf.split("\n", 1)
+                            parsed = self._consume_ndjson_line(line)
+                            if parsed is not None:
+                                final_result = parsed
+                    elif "ModelStreamError" in event:
+                        raise RuntimeError(
+                            f"SageMaker ModelStreamError: {event['ModelStreamError']}"
+                        )
+                    elif "InternalStreamFailure" in event:
+                        raise RuntimeError(
+                            f"SageMaker InternalStreamFailure: {event['InternalStreamFailure']}"
+                        )
+
+                buf += decoder.decode(b"", final=True)
+                if buf.strip():
+                    parsed = self._consume_ndjson_line(buf)
+                    if parsed is not None:
+                        final_result = parsed
+
+                if final_result is None:
+                    raise RuntimeError(
+                        "SageMaker response stream ended without a compilation result."
+                    )
+                if isinstance(final_result, dict) and final_result.get("status") in (
+                    "ERROR",
+                    "COMPILER_FAULT",
+                ):
+                    raise RuntimeError(
+                        f"SageMaker Streaming Compilation Error: {final_result}"
+                    )
+                return final_result
 
             response = self._sm_runtime.invoke_endpoint(**invoke_kwargs)
             raw = response["Body"].read().decode("utf-8")
@@ -1261,10 +1351,36 @@ class RSPClient:
             return result
 
         if self.transport == "http":
+            req_headers = dict(self.headers)
+            if stream:
+                req_headers["Accept"] = "application/x-ndjson"
+                with requests.post(
+                    f"{self.base_url}/v1/precompile",
+                    data=serialized_body,
+                    headers=req_headers,
+                    stream=True,
+                    timeout=SAGEMAKER_STREAM_READ_TIMEOUT_S,
+                ) as response:
+                    if response.status_code != 200:
+                        raise RuntimeError(
+                            f"API Error {response.status_code}: {response.text}"
+                        )
+                    final_result = None
+                    for line in response.iter_lines(decode_unicode=True):
+                        if line:
+                            parsed = self._consume_ndjson_line(line)
+                            if parsed is not None:
+                                final_result = parsed
+                    if final_result is None:
+                        raise RuntimeError(
+                            "HTTP response stream ended without a compilation result."
+                        )
+                    return final_result
+
             response = requests.post(
                 f"{self.base_url}/v1/precompile",
                 data=serialized_body,
-                headers=self.headers,
+                headers=req_headers,
             )
             if response.status_code != 200:
                 raise RuntimeError(f"API Error {response.status_code}: {response.text}")
@@ -1298,7 +1414,14 @@ class RSPClient:
         backend: Optional[Any] = None,
         force_refresh_calibration: bool = False,
         verify_digest: bool = False,
+        stream: bool = False,
     ) -> Dict[str, Any]:
+        """
+        Compiles a circuit or state target via the configured SageMaker AI endpoint.
+        Set `stream=True` to use SageMaker Real-Time response streaming
+        (`invoke_endpoint_with_response_stream`) for compiles between 60 s and 8 min
+        without requiring Batch Transform.
+        """
         if routing_pass == "double_statevector":
             if isinstance(target, QuantumCircuit):
                 return self.encoder.auto_encode(
@@ -1319,6 +1442,7 @@ class RSPClient:
                     backend=backend,
                     force_refresh_calibration=force_refresh_calibration,
                     verify_digest=verify_digest,
+                    stream=stream,
                 )
             raise ValueError("double_statevector requires a QuantumCircuit.")
 
@@ -1341,7 +1465,7 @@ class RSPClient:
             force_refresh_calibration=force_refresh_calibration,
         )
 
-        result = self._invoke(payload)
+        result = self._invoke(payload, stream=stream)
 
         if verify_digest and not self.verify_output_digest(result):
             raise RuntimeError(
@@ -1383,10 +1507,11 @@ class RSPClient:
         verify_digest: bool = False,
     ) -> Dict[str, Any]:
         """
-        Compiles large-scale circuits (>25 MB payload or >60 s runtime, such as
-        500Q Dynamic QEC or 1,000Q+ workloads) using Amazon SageMaker Batch Transform
-        (up to 100 MB payload / 60 min runtime, strictly inside the buyer's AWS
-        account with zero external network access).
+        Enterprise-tier workflow: Compiles very large circuits (>25 MB payload or
+        >8 min runtime) using Amazon SageMaker Batch Transform (up to 100 MB payload /
+        60 min runtime, strictly inside the buyer's AWS account with zero external
+        network access). For Pay-As-You-Go real-time endpoints up to 8 min, use
+        `compile(..., stream=True)` instead.
         """
         payload, virtual_mapping, processed_target = self._build_payload(
             target=target,
@@ -1661,7 +1786,8 @@ class RSPClient:
         """
         One-call enterprise workflow:
         1. Fetches/caches daily calibration data client-side (from backend or URL).
-        2. Compiles inside the buyer's locked SageMaker AI endpoint.
+        2. Compiles inside the buyer's locked SageMaker AI endpoint (pass `stream=True`
+           in compile_kwargs for 60 s - 8 min Real-Time compiles).
         3. Submits the optimized circuit directly to quantum hardware (or Q-CTRL
            Fire Opal) using the buyer's local credentials.
         """
@@ -1840,4 +1966,4 @@ class RSPClient:
             "ensemble_size": ensemble_size,
             "gamma": metadata.get("gamma", 1.0),
             "syndrome_measurements": syndrome_ops,
-        }
+          }
